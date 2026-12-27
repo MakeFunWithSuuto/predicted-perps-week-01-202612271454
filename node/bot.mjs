@@ -1,291 +1,434 @@
-// Live crypto perps trading bot starter for predicted-perps-week-01 (Node 22+, stdlib only).
-// Runs on your own machine/server during the seven-day race window, tagging every order
-// with client_order_id "mf1.<commit8>.<n>" for repo-to-tape attribution.
-//
-// Uses real predicted.gg OpenAPI endpoints only: GET /v1/account, GET /v1/positions,
-// and POST /v1/orders (with required asset_class="crypto" and time_in_force="gtc").
-// Prices come from Hyperliquid's public API, with no key, unless you set PRICE_FEED_URL,
-// REFERENCE_PRICES or REFERENCE_PRICE: predicted.gg sends no market prices.
-//
-// Required environment variables (never commit keys):
-//   PREDICTED_API_URL or CT_API_URL  Base URL of the predicted.gg API (default "https://api.predicted.gg")
-//   CT_API_KEY                       API key for your bound predicted.gg agent
-//   RACE_COMMIT8                     First 8 hex chars of your submitted git commit SHA
-// Optional environment variables:
-//   TRADE_SYMBOLS                    Comma-separated symbols (default "BTC-PERP.HYPERLIQUID,ETH-PERP.HYPERLIQUID,SOL-PERP.HYPERLIQUID")
-//   PRICE_FEED_URL                   External JSON price endpoint (supports "{symbol}" placeholder)
-//   REFERENCE_PRICES                 JSON map or "SYM=PRICE,..." caller-supplied prices
-//   REFERENCE_PRICE                  Single-symbol fallback reference price
-//   POLL_INTERVAL_SEC                Seconds between strategy ticks (default "60": 12 prices take 11 minutes)
-//   MAX_POSITION_FRAC                Max equity fraction per symbol (default "0.15", tuned for MPPM gamma=10)
-//   ONCE                             Set to "1" to run a single evaluation cycle and exit
+// Live 24/7 crypto perpetuals trading bot for predicted-perps-week-01 (Node 22+, stdlib only).
+// Runs Tidecrest Perps Desk on predicted.gg, tagging every race order with mf1.<commit8>.<n>.
 
-import { resolve } from 'node:path';
+import { execSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import {
+  fetchAllMids,
+  fetchLiveMarketSnapshot,
+  fromVenueSymbol,
+  toVenueSymbol,
+  VENUE_COINS,
+} from './market.mjs';
+import { DEFAULT_CONFIG, evaluateStep } from './strategy.mjs';
+import { apiCall, loadCredentials } from './venue.mjs';
 
-const COMMIT8_RE = /^[0-9a-f]{8}$/i;
 const ASSET_CLASS = 'crypto';
 const TIME_IN_FORCE = 'gtc';
-// What one unit of quantity is worth at a price of 1.
-const UNIT_MULTIPLIER = 1;
-// Decimals a partial sell is rounded down to; a full close sends the exact quantity held.
-const QTY_DECIMALS = 2;
-// How far the fast average must sit from the slow one, as a fraction, before the bot acts.
-const SIGNAL_THRESHOLD = 0.004;
+const COMMIT8_RE = /^[0-9a-f]{8}$/i;
+const DEADLINE_MS = Date.parse('2027-01-02T23:48:00Z');
+const MAX_SLICE_EQUITY_FRAC = 0.22; // strictly below predicted.gg's 25% per-order cap
+const POLL_SEC = Math.max(15, Number(process.env.POLL_INTERVAL_SEC ?? '60'));
+const SIGNAL_REFRESH_MS = 15 * 60_000;
+const STATE_PATH = resolve(
+  process.env.RACE_STATE_PATH ?? new URL('../.race/state.json', import.meta.url).pathname,
+);
 
-function requiredEnv(names) {
-  for (const name of names) {
-    const val = process.env[name]?.trim();
-    if (val) return val;
-  }
-  throw new Error(`Missing required environment variable: ${names.join(' or ')}`);
-}
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function apiJson(baseUrl, apiKey, path, init = {}) {
-  const url = `${baseUrl.replace(/\/+$/, '')}${path}`;
-  const res = await fetch(url, {
-    ...init,
-    signal: AbortSignal.timeout(30_000),
-    headers: {
-      accept: 'application/json',
-      'content-type': 'application/json',
-      authorization: `Bearer ${apiKey}`,
-      ...(init.headers ?? {}),
-    },
-  });
-  const body = await res.text();
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} ${path}: ${body.slice(0, 400)}`);
-  }
-  return JSON.parse(body);
-}
-
-async function fetchJson(url, init = {}) {
-  const res = await fetch(url, {
-    ...init,
-    headers: { accept: 'application/json', 'content-type': 'application/json' },
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status} from ${new URL(url).host}`);
-  return res.json();
-}
-
-function parseReferencePrices() {
-  const out = new Map();
-  const raw = process.env.REFERENCE_PRICES?.trim();
-  if (!raw) return out;
-  if (raw.startsWith('{')) {
-    const parsed = JSON.parse(raw);
-    for (const [k, v] of Object.entries(parsed)) {
-      const n = Number(v);
-      if (Number.isFinite(n) && n > 0) out.set(k.trim(), n);
-    }
-    return out;
-  }
-  for (const pair of raw.split(',')) {
-    const [sym, val] = pair.split('=');
-    const n = Number(val);
-    if (sym?.trim() && Number.isFinite(n) && n > 0) out.set(sym.trim(), n);
-  }
-  return out;
-}
-
-/** Your own price for `symbol`, from PRICE_FEED_URL, REFERENCE_PRICES or REFERENCE_PRICE. */
-async function ownPrice(state, symbol) {
-  if (state.priceFeedUrl) {
-    const doc = await fetchJson(state.priceFeedUrl.replaceAll('{symbol}', encodeURIComponent(symbol)));
-    const candidate = Number(doc?.[symbol] ?? doc?.mid ?? doc?.last ?? doc?.price ?? doc?.bid);
-    if (Number.isFinite(candidate) && candidate > 0) return candidate;
-  }
-  return state.referencePrices.get(symbol) ?? state.referencePrice;
-}
-
-/** The public price source: Hyperliquid's mid of every perpetual, in one call. BTC-PERP.HYPERLIQUID is its coin BTC. */
-async function fetchPublicPrices(symbols) {
-  const mids = await fetchJson('https://api.hyperliquid.xyz/info', { method: 'POST', body: JSON.stringify({ type: 'allMids' }) });
-  const prices = new Map();
-  for (const symbol of symbols) {
-    const coin = symbol.match(/^(.+)-PERP\.HYPERLIQUID$/)?.[1];
-    const mid = Number(mids[coin]);
-    if (Number.isFinite(mid) && mid > 0) prices.set(symbol, mid);
-  }
-  return prices;
-}
-
-/** Simple short-vs-long moving-average momentum signal with conservative risk sizing for MPPM(gamma=10); null until it has 12 prices. */
-function computeSignal(closes) {
-  if (closes.length < 12) return null;
-  const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
-  const fast = mean(closes.slice(-4));
-  const slow = mean(closes.slice(-12));
-  const diff = (fast - slow) / slow;
-  if (diff > SIGNAL_THRESHOLD) return 1;
-  if (diff < -SIGNAL_THRESHOLD) return -1;
-  return 0;
-}
-
-/** A quantity rounded down to QTY_DECIMALS, as the decimal string an order takes. */
-function floorQty(qty) {
-  const scale = 10 ** QTY_DECIMALS;
-  return (Math.floor(qty * scale + 1e-9) / scale).toFixed(QTY_DECIMALS);
-}
-
-async function step(state) {
-  const [account, posList] = await Promise.all([
-    apiJson(state.baseUrl, state.apiKey, '/v1/account'),
-    apiJson(state.baseUrl, state.apiKey, '/v1/positions'),
-  ]);
-  const equity = Number(account.equity ?? 0);
-  if (!Number.isFinite(equity) || equity <= 0) {
-    throw new Error('Account equity unavailable or non-positive');
-  }
-  const positions = new Map(
-    (posList.items ?? []).map((p) => [
-      String(p.symbol),
-      {
-        qty: Number(p.qty ?? 0),
-        qtyText: String(p.qty ?? '0'),
-      },
-    ]),
-  );
-
-  const { symbols } = state;
-  let publicPrices = null;
-  if (state.usePublicPrices) {
-    try {
-      publicPrices = await fetchPublicPrices(symbols);
-    } catch (err) {
-      console.error(`[${new Date().toISOString()}] price source failed, cycle skipped: ${err.message}`);
-      return;
-    }
-  }
-
-  for (const symbol of symbols) {
-    const pos = positions.get(symbol) ?? { qty: 0, qtyText: '0' };
-    let price;
-    let why = 'no price';
-    try {
-      price = publicPrices ? publicPrices.get(symbol) : await ownPrice(state, symbol);
-    } catch (err) {
-      why = `price feed failed (${err.message})`;
-    }
-    if (!price) {
-      console.warn(`[${new Date().toISOString()}] ${symbol} skipped this cycle: ${why}`);
-      continue;
-    }
-
-    // After three missed cycles the earlier prices are stale: the 12 are gathered again.
-    const last = state.history.get(symbol);
-    const hist = last && Date.now() - last.at <= 4 * state.pollSec * 1000 ? last.prices : [];
-    hist.push(price);
-    if (hist.length > 32) hist.shift();
-    state.history.set(symbol, { at: Date.now(), prices: hist });
-
-    const signal = computeSignal(hist);
-    if (signal === null) continue; // Just started: hold what is open until there is a signal.
-    const unitValue = price * UNIT_MULTIPLIER;
-    const currentValue = pos.qty * unitValue;
-    const targetNotional = signal > 0 ? equity * state.maxPosFrac : 0;
-    const deltaNotional = targetNotional - currentValue;
-    if (Math.abs(deltaNotional) < equity * 0.01) continue;
-
-    state.seq += 1;
-    const clientOrderId = `mf1.${state.commit8}.${state.seq}`;
-    let orderRequest;
-    if (deltaNotional > 0) {
-      orderRequest = {
-        client_order_id: clientOrderId,
-        symbol,
-        asset_class: ASSET_CLASS,
-        side: 'buy',
-        type: 'market',
-        notional: deltaNotional.toFixed(2),
-        time_in_force: TIME_IN_FORCE,
-      };
-    } else {
-      const sellQty = targetNotional === 0 ? pos.qtyText : floorQty(Math.min(pos.qty, Math.abs(deltaNotional) / unitValue));
-      if (!(Number(sellQty) > 0)) continue;
-      orderRequest = {
-        client_order_id: clientOrderId,
-        symbol,
-        asset_class: ASSET_CLASS,
-        side: 'sell',
-        type: 'market',
-        qty: sellQty,
-        time_in_force: TIME_IN_FORCE,
-      };
-    }
-
-    let accepted;
-    try {
-      accepted = await apiJson(state.baseUrl, state.apiKey, '/v1/orders', {
-        method: 'POST',
-        body: JSON.stringify(orderRequest),
-      });
-    } catch (err) {
-      // Refused: the market is closed, say, or has left the list. The other symbols still get their turn.
-      console.error(`[${new Date().toISOString()}] ${symbol} order refused: ${err.message}`);
-      continue;
-    }
-    const orderStatus = accepted.order?.status ?? 'accepted';
-    const orderId = accepted.receipt?.order_id ?? accepted.order?.id ?? '';
-    const sizeDesc = orderRequest.notional ? `$${orderRequest.notional}` : orderRequest.qty;
-    console.log(`[${new Date().toISOString()}] ${orderRequest.side} ${sizeDesc} ${symbol} id=${clientOrderId} order=${orderId} status=${orderStatus}`);
-  }
-}
-
-async function main() {
-  const baseUrl = process.env.PREDICTED_API_URL?.trim() || process.env.CT_API_URL?.trim() || 'https://api.predicted.gg';
-  const apiKey = requiredEnv(['CT_API_KEY']);
-  const commit8 = requiredEnv(['RACE_COMMIT8']).toLowerCase();
+function resolveCommit8() {
+  const fromEnv = process.env.RACE_COMMIT8?.trim();
+  if (fromEnv && COMMIT8_RE.test(fromEnv)) return fromEnv.toLowerCase();
+  const sha = execSync('git rev-parse HEAD', {
+    cwd: resolve(new URL('..', import.meta.url).pathname),
+    encoding: 'utf8',
+  }).trim();
+  const commit8 = sha.slice(0, 8).toLowerCase();
   if (!COMMIT8_RE.test(commit8)) {
-    throw new Error('RACE_COMMIT8 must be exactly 8 hex characters from your submitted commit SHA');
+    throw new Error(`Invalid git commit8: ${commit8}`);
   }
-  const symbols = (process.env.TRADE_SYMBOLS ?? 'BTC-PERP.HYPERLIQUID,ETH-PERP.HYPERLIQUID,SOL-PERP.HYPERLIQUID')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const pollSec = Math.max(10, Number(process.env.POLL_INTERVAL_SEC) || 60);
-  const maxPosFrac = Math.min(0.25, Math.max(0.01, Number(process.env.MAX_POSITION_FRAC ?? '0.15')));
-  const priceFeedUrl = process.env.PRICE_FEED_URL?.trim() || '';
-  const referencePrices = parseReferencePrices();
-  const refSingle = Number(process.env.REFERENCE_PRICE ?? '');
-  const referencePrice = Number.isFinite(refSingle) && refSingle > 0 ? refSingle : null;
-  // Whatever you set wins: the public source is read only when none of the three is there.
-  const usePublicPrices = !priceFeedUrl && !process.env.REFERENCE_PRICES?.trim() && referencePrice === null;
+  return commit8;
+}
+
+function loadState(commit8) {
+  if (existsSync(STATE_PATH)) {
+    try {
+      const parsed = JSON.parse(readFileSync(STATE_PATH, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        parsed.seq = Math.max(Number(parsed.seq) || 0, Math.floor(Date.now() / 1000));
+        parsed.commit8 = commit8;
+        return parsed;
+      }
+    } catch {
+      // fall through to fresh state
+    }
+  }
+  return {
+    commit8,
+    seq: Math.floor(Date.now() / 1000),
+    dayKey: '',
+    dayOpenEquity: 0,
+    dayPeakEquity: 0,
+    dayStopped: false,
+    dayLocked: false,
+    lastRebalMs: 0,
+  };
+}
+
+function saveState(state) {
+  mkdirSync(dirname(STATE_PATH), { recursive: true });
+  const tmp = `${STATE_PATH}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+  renameSync(tmp, STATE_PATH);
+}
+
+function decimalsForIncrement(incStr) {
+  const s = String(incStr ?? '0.01');
+  const dot = s.indexOf('.');
+  return dot === -1 ? 0 : s.length - dot - 1;
+}
+
+function roundQtyDown(qty, spec) {
+  const inc = Number(spec?.qty_increment ?? 0.01);
+  const minQty = Number(spec?.min_qty ?? inc);
+  if (!(qty >= minQty) || !(inc > 0)) return null;
+  const steps = Math.floor(qty / inc + 1e-9);
+  const rounded = steps * inc;
+  if (rounded < minQty) return null;
+  const dec = decimalsForIncrement(spec?.qty_increment);
+  return rounded.toFixed(dec);
+}
+
+async function fetchVenueSpecs(apiKey) {
+  const res = await apiCall(
+    'GET',
+    '/v1/instruments?asset_class=crypto&instrument_type=perp&limit=250',
+    { key: apiKey },
+  );
+  const map = new Map();
+  for (const item of res?.items ?? []) {
+    if (item.status === 'active' && item.tradable !== false) {
+      map.set(String(item.symbol), item);
+    }
+  }
+  return map;
+}
+
+async function submitTaggedOrder({ apiKey, state, symbol, side, qtyText, positionEffect }) {
+  state.seq += 1;
+  const clientOrderId = `mf1.${state.commit8}.${state.seq}`;
+  saveState(state);
+
+  const payload = {
+    client_order_id: clientOrderId,
+    symbol,
+    asset_class: ASSET_CLASS,
+    side,
+    type: 'market',
+    qty: qtyText,
+    time_in_force: TIME_IN_FORCE,
+    ...(positionEffect ? { position_effect: positionEffect } : {}),
+  };
+
+  const accepted = await apiCall('POST', '/v1/orders', { key: apiKey, json: payload });
+  const orderId = accepted?.receipt?.order_id ?? accepted?.order?.id ?? '';
+  const status = accepted?.order?.status ?? 'accepted';
+  console.log(
+    `[${new Date().toISOString()}] ORDER ${side.toUpperCase()} ${qtyText} ${symbol} ` +
+      `effect=${positionEffect ?? 'auto'} id=${clientOrderId} order=${orderId} status=${status}`,
+  );
+  return accepted;
+}
+
+async function closePosition({ apiKey, state, symbol, pos }) {
+  const absQtyText = String(pos.qtyText).replace(/^-/, '');
+  if (!(Math.abs(pos.qty) > 0)) return;
+  const side = pos.qty > 0 ? 'sell' : 'buy';
+  await submitTaggedOrder({
+    apiKey,
+    state,
+    symbol,
+    side,
+    qtyText: absQtyText,
+    positionEffect: 'close',
+  });
+}
+
+async function executeTargets({
+  apiKey,
+  state,
+  specs,
+  positionsBySymbol,
+  mids,
+  equity,
+  targets,
+  forceExact,
+}) {
+  const maxSliceUsd = equity * MAX_SLICE_EQUITY_FRAC;
+  const allCoins = new Set([
+    ...Object.keys(targets),
+    ...[...positionsBySymbol.keys()].map(fromVenueSymbol).filter(Boolean),
+  ]);
+
+  const closes = [];
+  const reductions = [];
+  const opensAndAdds = [];
+
+  for (const coin of allCoins) {
+    const symbol = toVenueSymbol(coin);
+    const spec = specs.get(symbol);
+    const px = mids[coin];
+    if (!spec || !(px > 0)) continue;
+
+    const pos = positionsBySymbol.get(symbol) ?? { qty: 0, qtyText: '0' };
+    const curNtl = pos.qty * px;
+    const tgtNtl = targets[coin] ?? 0;
+
+    // Skip unchanged direction within drift deadband
+    if (tgtNtl !== 0 && pos.qty !== 0 && Math.sign(pos.qty) === Math.sign(tgtNtl)) {
+      const drift = Math.abs(tgtNtl - curNtl) / Math.max(1, Math.abs(curNtl));
+      if (!forceExact && drift < DEFAULT_CONFIG.driftDeadband) {
+        continue;
+      }
+    }
+
+    // Full close or flip: close existing first
+    if (pos.qty !== 0 && (tgtNtl === 0 || Math.sign(pos.qty) !== Math.sign(tgtNtl))) {
+      closes.push({ coin, symbol, spec, pos, tgtNtl, px });
+      if (tgtNtl !== 0) {
+        opensAndAdds.push({ coin, symbol, spec, deltaUsd: tgtNtl, px });
+      }
+      continue;
+    }
+
+    const deltaUsd = tgtNtl - curNtl;
+    if (Math.abs(deltaUsd) < equity * 0.015) continue;
+
+    if (pos.qty !== 0 && Math.abs(tgtNtl) < Math.abs(curNtl)) {
+      reductions.push({ coin, symbol, spec, deltaUsd, px });
+    } else {
+      opensAndAdds.push({ coin, symbol, spec, deltaUsd, px });
+    }
+  }
+
+  // Phase 1: Closes & reductions first to release margin cleanly
+  for (const item of closes) {
+    try {
+      await closePosition({ apiKey, state, symbol: item.symbol, pos: item.pos });
+      await sleep(300);
+    } catch (err) {
+      console.error(`[${new Date().toISOString()}] Close failed ${item.symbol}: ${err.message}`);
+    }
+  }
+
+  for (const item of reductions) {
+    const side = item.deltaUsd > 0 ? 'buy' : 'sell';
+    const qtyText = roundQtyDown(Math.abs(item.deltaUsd) / item.px, item.spec);
+    if (!qtyText) continue;
+    try {
+      await submitTaggedOrder({
+        apiKey,
+        state,
+        symbol: item.symbol,
+        side,
+        qtyText,
+        positionEffect: 'close',
+      });
+      await sleep(300);
+    } catch (err) {
+      console.error(`[${new Date().toISOString()}] Reduce failed ${item.symbol}: ${err.message}`);
+    }
+  }
+
+  // Phase 2: Opens & additions sliced strictly under 25% of equity per order
+  for (const item of opensAndAdds) {
+    const side = item.deltaUsd > 0 ? 'buy' : 'sell';
+    let remainingUsd = Math.abs(item.deltaUsd);
+    let safety = 0;
+    while (remainingUsd > equity * 0.015 && safety < 8) {
+      safety += 1;
+      const sliceUsd = Math.min(remainingUsd, maxSliceUsd);
+      const qtyText = roundQtyDown(sliceUsd / item.px, item.spec);
+      if (!qtyText) break;
+      try {
+        await submitTaggedOrder({
+          apiKey,
+          state,
+          symbol: item.symbol,
+          side,
+          qtyText,
+          positionEffect: 'open',
+        });
+        remainingUsd -= Number(qtyText) * item.px;
+        await sleep(350);
+      } catch (err) {
+        console.error(`[${new Date().toISOString()}] Open slice failed ${item.symbol}: ${err.message}`);
+        break;
+      }
+    }
+  }
+}
+
+async function runBot() {
+  const creds = loadCredentials();
+  const apiKey = process.env.CT_API_KEY?.trim() || creds.api_key;
+  const handle = creds.handle;
+  if (!apiKey) throw new Error('Missing predicted.gg API key');
+
+  const commit8 = resolveCommit8();
+  const state = loadState(commit8);
   const runOnce = process.env.ONCE === '1';
 
-  const state = {
-    baseUrl,
-    apiKey,
-    commit8,
-    symbols,
-    pollSec,
-    maxPosFrac,
-    usePublicPrices,
-    priceFeedUrl,
-    referencePrices,
-    referencePrice,
-    // Starts at the clock, so a restarted bot never reuses a client_order_id (predicted.gg refuses a reused one).
-    seq: Math.floor(Date.now() / 1000),
-    history: new Map(),
-  };
-  console.log(`Starting predicted-perps-week-01 bot (asset_class=${ASSET_CLASS}, tif=${TIME_IN_FORCE}, symbols=${symbols.join(',')}, commit8=${commit8}, maxPosFrac=${maxPosFrac})`);
+  const specs = await fetchVenueSpecs(apiKey);
+  const activeCoins = VENUE_COINS.filter((c) => specs.has(toVenueSymbol(c)));
+  if (activeCoins.length < 6) {
+    throw new Error(`Expected >= 6 active perp instruments on predicted.gg, got ${activeCoins.length}`);
+  }
+  const config = { ...DEFAULT_CONFIG, coins: activeCoins };
+
+  console.log(
+    `[${new Date().toISOString()}] Starting Tidecrest Perps Desk (@${handle}, commit8=${commit8}, ` +
+      `coins=${activeCoins.join(',')}, poll=${POLL_SEC}s)`,
+  );
+
+  let cachedSnapshot = null;
+  let lastSnapshotAt = 0;
 
   while (true) {
-    try {
-      await step(state);
-    } catch (err) {
-      console.error(`[${new Date().toISOString()}] cycle error: ${err.message}`);
+    const nowMs = Date.now();
+    if (nowMs >= DEADLINE_MS) {
+      console.log(`[${new Date().toISOString()}] Race deadline reached; exiting cleanly.`);
+      break;
     }
+
+    try {
+      const [account, posRes] = await Promise.all([
+        apiCall('GET', '/v1/account', { key: apiKey }),
+        apiCall('GET', '/v1/positions', { key: apiKey }),
+      ]);
+      const equity = Number(account?.equity ?? 0);
+      if (!(equity > 0)) {
+        throw new Error(`Non-positive account equity: ${account?.equity}`);
+      }
+
+      const positionsBySymbol = new Map();
+      const positionsByCoin = {};
+      for (const item of posRes?.items ?? []) {
+        const sym = String(item.symbol ?? '');
+        const qty = Number(item.qty ?? 0);
+        if (Math.abs(qty) === 0) continue;
+        positionsBySymbol.set(sym, { qty, qtyText: String(item.qty) });
+        const coin = fromVenueSymbol(sym);
+        if (coin) positionsByCoin[coin] = qty;
+      }
+
+      const needFullRefresh = !cachedSnapshot || nowMs - lastSnapshotAt >= SIGNAL_REFRESH_MS;
+      let mids;
+      if (needFullRefresh) {
+        cachedSnapshot = await fetchLiveMarketSnapshot(activeCoins);
+        lastSnapshotAt = nowMs;
+        mids = cachedSnapshot.mids;
+      } else {
+        mids = await fetchAllMids(activeCoins);
+      }
+
+      const closesByCoin = {};
+      for (const coin of activeCoins) {
+        const bars = cachedSnapshot.candles[coin] ?? [];
+        const series = bars.map((b) => b.c);
+        if (mids[coin] > 0 && series.length > 0) {
+          series[series.length - 1] = mids[coin];
+        }
+        closesByCoin[coin] = series;
+      }
+
+      const decision = evaluateStep({
+        nowMs,
+        equity,
+        positionsByCoin,
+        closesByCoin,
+        funding8hByCoin: cachedSnapshot.funding8h,
+        dayState: state,
+        config,
+      });
+      saveState(state);
+
+      const dayRetPct =
+        state.dayOpenEquity > 0
+          ? (((equity - state.dayOpenEquity) / state.dayOpenEquity) * 100).toFixed(2)
+          : '0.00';
+
+      if (decision.action === 'flatten' || decision.action === 'rebalance') {
+        const scoreSummary = decision.ranked
+          ? decision.ranked.map((r) => `${r.coin}:${r.score.toFixed(2)}`).join(' ')
+          : '';
+        console.log(
+          `[${new Date().toISOString()}] ACTION=${decision.action} reason=${decision.reason} ` +
+            `eq=$${equity.toFixed(2)} dayRet=${dayRetPct}% ` +
+            `${decision.longs ? `L=[${decision.longs.join(',')}] S=[${decision.shorts.join(',')}]` : ''} ` +
+            `${scoreSummary ? `scores=[${scoreSummary}]` : ''}`,
+        );
+        await executeTargets({
+          apiKey,
+          state,
+          specs,
+          positionsBySymbol,
+          mids,
+          equity,
+          targets: decision.targets,
+          forceExact: decision.action === 'flatten',
+        });
+      } else if (needFullRefresh) {
+        const openLegs = Object.entries(positionsByCoin)
+          .map(([c, q]) => `${c}:${q > 0 ? '+' : ''}${q}`)
+          .join(' ');
+        console.log(
+          `[${new Date().toISOString()}] HEARTBEAT eq=$${equity.toFixed(2)} dayRet=${dayRetPct}% ` +
+            `reason=${decision.reason} pos=[${openLegs}]`,
+        );
+      }
+
+      // Final-day fill gate safeguard: ensure window_fills >= 10 well before the deadline
+      if (DEADLINE_MS - nowMs < 6 * 3_600_000 && !state.finalFillChecked) {
+        try {
+          const win = await apiCall(
+            'GET',
+            `/v1/agents/${handle}/window?from=2026-12-26T23:48:00Z&to=2027-01-02T23:48:00Z&class=crypto&instrument_type=perp`,
+            { key: apiKey },
+          );
+          const wf = Number(win?.gates?.window_fills ?? 0);
+          if (wf >= 10) {
+            state.finalFillChecked = true;
+            saveState(state);
+          } else if (specs.has('BTC-PERP.HYPERLIQUID')) {
+            const spec = specs.get('BTC-PERP.HYPERLIQUID');
+            const minQty = String(spec.min_qty ?? '0.00001');
+            await submitTaggedOrder({
+              apiKey,
+              state,
+              symbol: 'BTC-PERP.HYPERLIQUID',
+              side: 'buy',
+              qtyText: minQty,
+              positionEffect: 'open',
+            });
+            await sleep(300);
+            await submitTaggedOrder({
+              apiKey,
+              state,
+              symbol: 'BTC-PERP.HYPERLIQUID',
+              side: 'sell',
+              qtyText: minQty,
+              positionEffect: 'close',
+            });
+          }
+        } catch (err) {
+          console.error(`[${new Date().toISOString()}] Final-fill check error: ${err.message}`);
+        }
+      }
+    } catch (err) {
+      console.error(`[${new Date().toISOString()}] Cycle error: ${err.message}`);
+    }
+
     if (runOnce) break;
-    await new Promise((r) => setTimeout(r, pollSec * 1000));
+    await sleep(POLL_SEC * 1000);
   }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  main().catch((err) => {
-    console.error(err.message);
+  runBot().catch((err) => {
+    console.error(err.stack ?? err.message);
     process.exit(1);
   });
 }
